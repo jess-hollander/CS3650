@@ -1,13 +1,18 @@
 /** 
  * Threaded Merge Sort
  *
- * Modify this file to implement your multi-threaded version of merge sort. 
+ * Multi-threaded version of msort.c. The number of threads comes from the
+ * MSORT_THREADS environment variable (default 1). The array is split in half
+ * recursively, handing one half to a new thread at each level, until the
+ * thread budget runs out; from there each thread finishes its slice with the
+ * regular single-threaded merge sort.
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include <errno.h>
+#include <pthread.h>
 
 #include <assert.h>
 
@@ -21,8 +26,19 @@
 #define log(...)
 #endif
 
-/** The number of threads to be used for sorting. Default: 1 */
-int thread_count = 1;
+/*
+ * arguments for a thread that sorts one slice of the array
+ * nums and target are shared with the parent thread, but each thread only
+ * touches indices in [from, to), so the slices never overlap
+ * threads is how many threads (including this one) the slice may use
+ */
+typedef struct {
+  long *nums;
+  int from;
+  int to;
+  long *target;
+  int threads;
+} sort_args_t;
 
 /**
  * Print the given array of longs, an element per line.
@@ -78,20 +94,80 @@ void merge_sort_aux(long nums[], int from, int to, long target[]) {
 }
 
 
+void threaded_merge_sort_aux(long nums[], int from, int to, long target[],
+                             int threads);
+
+/*
+ * thread entry point, unpacks the args and sorts that slice
+ * arg must point to a sort_args_t that stays alive until the thread is joined
+ * always returns NULL
+ */
+void *sort_thread(void *arg) {
+  sort_args_t *args = (sort_args_t *) arg;
+  threaded_merge_sort_aux(args->nums, args->from, args->to, args->target,
+                          args->threads);
+  return NULL;
+}
+
+/*
+ * same as merge_sort_aux, but uses up to `threads` threads total
+ * (counting the calling thread)
+ * when there's more than one thread available, the left half goes to a new
+ * thread with half of the budget and the calling thread keeps the rest for
+ * the right half. every split makes exactly one new thread, so a budget of T
+ * ends up creating T - 1 new threads
+ * assumes threads >= 1
+ *
+ * Warning: nums gets overwritten.
+ */
+void threaded_merge_sort_aux(long nums[], int from, int to, long target[],
+                             int threads) {
+  assert(threads >= 1);
+
+  if (to - from <= 1) {
+    return;
+  }
+
+  if (threads == 1) {
+    merge_sort_aux(nums, from, to, target);
+    return;
+  }
+
+  int mid = (from + to) / 2;
+  int left_threads = threads / 2;
+  int right_threads = threads - left_threads;
+
+  // args live on this stack frame, which is fine since we join below
+  // before returning
+  sort_args_t left = { target, from, mid, nums, left_threads };
+  pthread_t left_thread;
+  if (pthread_create(&left_thread, NULL, sort_thread, &left) != 0) {
+    perror("pthread_create");
+    exit(1);
+  }
+
+  threaded_merge_sort_aux(target, mid, to, nums, right_threads);
+
+  // both halves have to be done before they can be merged
+  pthread_join(left_thread, NULL);
+  merge(nums, from, mid, to, target);
+}
+
 /**
- * Sort the given array and return the sorted version.
+ * Sort the given array and return the sorted version, using at most
+ * `threads` threads (including the caller). Assumes threads >= 1.
  *
  * The result is malloc'd so it is the caller's responsibility to free it.
  *
  * Warning: The source array gets overwritten.
  */
-long *merge_sort(long nums[], int count) {
+long *merge_sort(long nums[], int count, int threads) {
   long *result = calloc(count, sizeof(long));
   assert(result != NULL);
 
   memmove(result, nums, count * sizeof(long));
 
-  merge_sort_aux(nums, 0, count, result);
+  threaded_merge_sort_aux(nums, 0, count, result, threads);
 
   return result;
 }
@@ -112,7 +188,7 @@ int allocate_load_array(int argc, char **argv, long **array) {
     input = fopen(path, "r");
 
   if (input == NULL) {
-    fprintf(stdin, "Error opening file %s: %s", path, strerror(errno));
+    fprintf(stderr, "Error opening file %s: %s\n", path, strerror(errno));
     exit(1);
   }
 
@@ -147,9 +223,13 @@ int main(int argc, char **argv) {
   }
 
 
-  // get the number of threads from the environment variable SORT_THREADS
+  // get the number of threads from the environment variable MSORT_THREADS
+  // anything missing or less than 1 just means single threaded
+  int thread_count = 1;
   if (getenv("MSORT_THREADS") != NULL)
     thread_count = atoi(getenv("MSORT_THREADS"));
+  if (thread_count < 1)
+    thread_count = 1;
 
   log("Running with %d thread(s). Reading input.\n", thread_count);
 
@@ -164,7 +244,7 @@ int main(int argc, char **argv) {
  
   // Sort the array
   start_timer(&timer);
-  long *result = merge_sort(array, count);
+  long *result = merge_sort(array, count, thread_count);
   stop_timer(&timer);
   
   log("Sorting completed in %f seconds.\n", time_in_secs(&timer));
